@@ -29,11 +29,11 @@ git -C "$SRC_DIR" describe --tags --exact-match v0.18.5.1
 # Apply TraceGrove's read-only non-consensus telemetry patch (zero peer IPs!)
 python3 "$PATCH_SCRIPT" "$SRC_DIR"
 
-# Compile daemon target ONLY (fast, low disk usage; nice -n 15 so active sync stays smooth!)
+# Compile daemon target ONLY (uses all available cores at nice -n 15 so active sync stays smooth!)
 mkdir -p "$SRC_DIR/build/release"
 cd "$SRC_DIR/build/release"
 cmake -D CMAKE_BUILD_TYPE=Release -D BUILD_TESTS=OFF -D BUILD_GUI_DEPS=OFF -D USE_DEVICE_TREZOR=OFF ../..
-nice -n 15 make -j3 daemon
+nice -n 15 make -j"$(nproc)" daemon
 
 BIN="$SRC_DIR/build/release/bin/monerod"
 [[ -x "$BIN" ]] || { echo "Custom monerod binary missing after build." >&2; exit 1; }
