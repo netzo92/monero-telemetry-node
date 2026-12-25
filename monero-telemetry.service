@@ -1,0 +1,25 @@
+[Unit]
+Description=TraceGrove custom Monero node protocol telemetry daemon
+Wants=monerod.service
+After=monerod.service
+RequiresMountsFor=/var/lib/monero
+
+[Service]
+Type=simple
+User=monero
+Group=monero
+ExecStart=/usr/bin/python3 /opt/monero/custom/node_telemetry.py --rpc-url http://10.78.0.3:18081 --db /var/lib/monero/telemetry/telemetry.db --events-jsonl /var/lib/monero/telemetry/daemon_events.jsonl --interval-seconds 2.0
+Restart=always
+RestartSec=5
+MemoryHigh=512M
+MemoryMax=1G
+CPUQuota=50%
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/monero/telemetry
+
+[Install]
+WantedBy=multi-user.target
