@@ -31,9 +31,17 @@ CREATE TABLE IF NOT EXISTS mempool_txs(
   tx_hash TEXT PRIMARY KEY,
   first_seen_ms INTEGER NOT NULL,
   last_seen_ms INTEGER NOT NULL,
+  daemon_admit_ms INTEGER,
+  relay_method INTEGER,
   node_receive_time INTEGER,
+  tip_height_at_broadcast INTEGER,
+  max_used_block_height INTEGER,
   fee INTEGER,
   weight INTEGER,
+  fee_per_byte REAL,
+  pool_size_at_sighting INTEGER,
+  pool_fee_percentile REAL,
+  pool_median_fee_per_byte REAL,
   double_spend_seen INTEGER DEFAULT 0,
   relayed INTEGER DEFAULT 0,
   input_count INTEGER,
@@ -41,6 +49,27 @@ CREATE TABLE IF NOT EXISTS mempool_txs(
   extra_hex TEXT,
   key_images_json TEXT NOT NULL,
   rings_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mempool_fee_snapshots(
+  id INTEGER PRIMARY KEY,
+  ts_ms INTEGER NOT NULL,
+  tip_height INTEGER NOT NULL,
+  pool_size INTEGER NOT NULL,
+  min_fee_per_byte REAL,
+  median_fee_per_byte REAL,
+  p90_fee_per_byte REAL,
+  max_fee_per_byte REAL
+);
+CREATE INDEX IF NOT EXISTS idx_fee_snap_ts ON mempool_fee_snapshots(ts_ms);
+CREATE TABLE IF NOT EXISTS broadcast_bursts(
+  burst_id INTEGER PRIMARY KEY,
+  start_ms INTEGER NOT NULL,
+  end_ms INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  tx_count INTEGER NOT NULL,
+  tx_hashes_json TEXT NOT NULL,
+  relay_methods_json TEXT NOT NULL,
+  fee_rates_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ring_observations(
   id INTEGER PRIMARY KEY,
@@ -149,9 +178,27 @@ class TelemetryCollector:
         self.events_offset = 0
         with closing(self.connect()) as conn, conn:
             conn.executescript(SCHEMA)
+            self._migrate_schema(conn)
             row = conn.execute("SELECT value FROM meta WHERE key='events_offset'").fetchone()
             if row:
                 self.events_offset = int(row[0])
+
+    @staticmethod
+    def _migrate_schema(conn):
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(mempool_txs)")}
+        additions = [
+            ("daemon_admit_ms", "INTEGER"),
+            ("relay_method", "INTEGER"),
+            ("tip_height_at_broadcast", "INTEGER"),
+            ("max_used_block_height", "INTEGER"),
+            ("fee_per_byte", "REAL"),
+            ("pool_size_at_sighting", "INTEGER"),
+            ("pool_fee_percentile", "REAL"),
+            ("pool_median_fee_per_byte", "REAL"),
+        ]
+        for col, col_type in additions:
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE mempool_txs ADD COLUMN {col} {col_type}")
 
     def connect(self):
         conn = sqlite3.connect(self.db_path, timeout=30)
@@ -202,6 +249,52 @@ class TelemetryCollector:
                 key_image[:16], len(distinct_rings), len(inter), len(inter) == 1,
             )
 
+    def _record_burst_candidate(self, conn, tx_hash, ts_ms, relay_method, fee, weight, burst_gap_ms=1500):
+        """Group sub-second mempool admissions (from daemon_events.jsonl) into broadcast bursts."""
+        fee_rate = round(float(fee) / float(weight), 3) if fee is not None and weight and weight > 0 else None
+        last = conn.execute(
+            "SELECT burst_id, start_ms, end_ms, tx_hashes_json, relay_methods_json, fee_rates_json "
+            "FROM broadcast_bursts ORDER BY burst_id DESC LIMIT 1"
+        ).fetchone()
+        if last and 0 <= ts_ms - int(last[2]) <= burst_gap_ms:
+            tx_hashes = json.loads(last[3])
+            if tx_hash not in tx_hashes:
+                tx_hashes.append(tx_hash)
+                relays = json.loads(last[4])
+                relays.append(relay_method)
+                rates = json.loads(last[5])
+                rates.append(fee_rate)
+                conn.execute(
+                    "UPDATE broadcast_bursts SET end_ms=?, duration_ms=?, tx_count=?, tx_hashes_json=?, relay_methods_json=?, fee_rates_json=? WHERE burst_id=?",
+                    (ts_ms, max(0, ts_ms - int(last[1])), len(tx_hashes), json.dumps(tx_hashes), json.dumps(relays), json.dumps(rates), last[0]),
+                )
+            return
+        # Check whether an immediately preceding tx_pool_add event falls within burst_gap_ms
+        prev = conn.execute(
+            "SELECT ts_ms, tx_hash, payload_json FROM daemon_events "
+            "WHERE event_type='tx_pool_add' AND tx_hash != ? AND ts_ms BETWEEN ? AND ? "
+            "ORDER BY ts_ms DESC LIMIT 1",
+            (tx_hash, ts_ms - burst_gap_ms, ts_ms),
+        ).fetchone()
+        if prev:
+            prev_ev = json.loads(prev[2])
+            prev_w = prev_ev.get("weight")
+            prev_f = prev_ev.get("fee")
+            prev_rate = round(float(prev_f) / float(prev_w), 3) if prev_f is not None and prev_w and prev_w > 0 else None
+            start_ms = int(prev[0])
+            conn.execute(
+                "INSERT INTO broadcast_bursts(start_ms, end_ms, duration_ms, tx_count, tx_hashes_json, relay_methods_json, fee_rates_json) VALUES (?,?,?,?,?,?,?)",
+                (
+                    start_ms,
+                    ts_ms,
+                    max(0, ts_ms - start_ms),
+                    2,
+                    json.dumps([prev[1], tx_hash]),
+                    json.dumps([prev_ev.get("relay_method"), relay_method]),
+                    json.dumps([prev_rate, fee_rate]),
+                ),
+            )
+
     def ingest_daemon_events(self, conn):
         if not self.events_jsonl_path.is_file():
             return 0
@@ -224,12 +317,25 @@ class TelemetryCollector:
                 ev_type = str(ev.get("event", "unknown"))
                 ts_ms = int(ev.get("ts_ms") or now_ms())
                 tx_hash = ev.get("tx_hash")
+                if isinstance(tx_hash, str):
+                    tx_hash = tx_hash.lower()
                 conn.execute(
                     "INSERT INTO daemon_events(event_type, ts_ms, tx_hash, payload_json) VALUES (?,?,?,?)",
                     (ev_type, ts_ms, tx_hash, json.dumps(ev)),
                 )
                 ingested += 1
-                if ev_type == "double_spend_rejected" and tx_hash:
+                if ev_type == "tx_pool_add" and tx_hash:
+                    relay_method = ev.get("relay_method")
+                    self._record_burst_candidate(conn, tx_hash, ts_ms, relay_method, ev.get("fee"), ev.get("weight"))
+                    conn.execute(
+                        "UPDATE mempool_txs SET daemon_admit_ms=COALESCE(daemon_admit_ms, ?), "
+                        "relay_method=COALESCE(relay_method, ?), "
+                        "tip_height_at_broadcast=COALESCE(tip_height_at_broadcast, ?), "
+                        "max_used_block_height=COALESCE(max_used_block_height, ?) "
+                        "WHERE tx_hash=?",
+                        (ts_ms, relay_method, ev.get("tip_height"), ev.get("max_used_height"), tx_hash),
+                    )
+                elif ev_type == "double_spend_rejected" and tx_hash:
                     kis = ev.get("key_images") or []
                     rings = ev.get("rings") or []
                     for ki, ring in zip(kis, rings):
@@ -243,9 +349,44 @@ class TelemetryCollector:
         )
         return ingested
 
-    def poll_mempool(self, conn, ts_ms):
+    @staticmethod
+    def _quantile(sorted_vals, q):
+        if not sorted_vals:
+            return None
+        idx = (len(sorted_vals) - 1) * q
+        lo = int(idx)
+        hi = min(lo + 1, len(sorted_vals) - 1)
+        return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo), 3)
+
+    def poll_mempool(self, conn, ts_ms, tip_height=None):
         data = rpc_post(self.rpc_url, "/get_transaction_pool", {})
         txs = data.get("transactions") or []
+        fee_rates = []
+        for tx in txs:
+            fee = tx.get("fee")
+            weight = tx.get("weight")
+            if isinstance(fee, int) and isinstance(weight, int) and weight > 0:
+                fee_rates.append(fee / float(weight))
+        fee_rates.sort()
+        pool_size = len(txs)
+        median_fpb = self._quantile(fee_rates, 0.5)
+        p90_fpb = self._quantile(fee_rates, 0.9)
+        if tip_height is not None:
+            last_snap = conn.execute("SELECT ts_ms FROM mempool_fee_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+            # Record a compact fee-regime snapshot every 10s (or when pool changes significantly)
+            if not last_snap or (ts_ms - int(last_snap[0])) >= 10000:
+                conn.execute(
+                    "INSERT INTO mempool_fee_snapshots(ts_ms, tip_height, pool_size, min_fee_per_byte, median_fee_per_byte, p90_fee_per_byte, max_fee_per_byte) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        ts_ms,
+                        tip_height,
+                        pool_size,
+                        round(fee_rates[0], 3) if fee_rates else None,
+                        median_fpb,
+                        p90_fpb,
+                        round(fee_rates[-1], 3) if fee_rates else None,
+                    ),
+                )
         for tx in txs:
             tx_hash = (tx.get("id_hash") or "").lower()
             if not tx_hash:
@@ -265,19 +406,43 @@ class TelemetryCollector:
             except ValueError:
                 continue
             kis, rings, extra_hex = extract_tx_rings(parsed)
+            fee = tx.get("fee")
+            weight = tx.get("weight")
+            fpb = round(fee / float(weight), 3) if isinstance(fee, int) and isinstance(weight, int) and weight > 0 else None
+            pct = None
+            if fpb is not None and fee_rates:
+                below = sum(1 for r in fee_rates if r <= fpb)
+                pct = round(below / float(len(fee_rates)), 4)
+            ev_row = conn.execute(
+                "SELECT ts_ms, payload_json FROM daemon_events WHERE event_type='tx_pool_add' AND tx_hash=? ORDER BY id ASC LIMIT 1",
+                (tx_hash,),
+            ).fetchone()
+            daemon_admit_ms = int(ev_row[0]) if ev_row else None
+            relay_method = json.loads(ev_row[1]).get("relay_method") if ev_row else None
+            max_used_h = tx.get("max_used_block_height")
             conn.execute(
                 """INSERT INTO mempool_txs
-                   (tx_hash, first_seen_ms, last_seen_ms, node_receive_time, fee, weight,
-                    double_spend_seen, relayed, input_count, output_count, extra_hex,
-                    key_images_json, rings_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (tx_hash, first_seen_ms, last_seen_ms, daemon_admit_ms, relay_method,
+                    node_receive_time, tip_height_at_broadcast, max_used_block_height,
+                    fee, weight, fee_per_byte, pool_size_at_sighting, pool_fee_percentile,
+                    pool_median_fee_per_byte, double_spend_seen, relayed,
+                    input_count, output_count, extra_hex, key_images_json, rings_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     tx_hash,
                     ts_ms,
                     ts_ms,
+                    daemon_admit_ms,
+                    relay_method,
                     tx.get("receive_time"),
-                    tx.get("fee"),
-                    tx.get("weight"),
+                    tip_height,
+                    max_used_h,
+                    fee,
+                    weight,
+                    fpb,
+                    pool_size,
+                    pct,
+                    median_fpb,
                     int(bool(tx.get("double_spend_seen"))),
                     int(bool(tx.get("relayed"))),
                     len(parsed.get("vin", [])),
@@ -408,7 +573,8 @@ class TelemetryCollector:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('synchronized', ?)", (str(bool(info.get("synchronized"))),))
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_poll_ms', ?)", (str(ts_ms),))
             if info.get("synchronized"):
-                self.poll_mempool(conn, ts_ms)
+                tip_height = int(info.get("height", 1)) - 1
+                self.poll_mempool(conn, ts_ms, tip_height=tip_height)
                 self.poll_alt_blocks(conn, ts_ms)
                 self.poll_tip_arrival(conn, info, ts_ms)
 

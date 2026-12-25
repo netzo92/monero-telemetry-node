@@ -75,14 +75,16 @@ inline void log_double_spend_tx(const crypto::hash &tx_hash, const cryptonote::t
   write_jsonl(os.str());
 }
 
-inline void log_tx_pool_add(const crypto::hash &tx_hash, int relay_method, bool kept_by_block, uint64_t fee, uint64_t weight) {
+inline void log_tx_pool_add(const crypto::hash &tx_hash, int relay_method, bool kept_by_block, uint64_t fee, uint64_t weight, uint64_t tip_height, uint64_t max_used_height) {
   std::ostringstream os;
   os << "{\"event\":\"tx_pool_add\",\"ts_ms\":" << now_ms()
      << ",\"tx_hash\":\"" << epee::string_tools::pod_to_hex(tx_hash) << "\""
      << ",\"relay_method\":" << relay_method
      << ",\"kept_by_block\":" << (kept_by_block ? "true" : "false")
      << ",\"fee\":" << fee
-     << ",\"weight\":" << weight << "}";
+     << ",\"weight\":" << weight
+     << ",\"tip_height\":" << tip_height
+     << ",\"max_used_height\":" << max_used_height << "}";
   write_jsonl(os.str());
 }
 
@@ -157,7 +159,7 @@ def main():
             raise RuntimeError("Could not find tvc.m_added_to_pool = !existing_tx; in tx_pool.cpp")
         patched = text.replace(
             add_anchor,
-            add_anchor + "\n        tracegrove_telemetry::log_tx_pool_add(id, static_cast<int>(tx_relay), kept_by_block, fee, tx_weight);",
+            add_anchor + "\n        const uint64_t tg_h = m_blockchain.get_current_blockchain_height();\n        tracegrove_telemetry::log_tx_pool_add(id, static_cast<int>(tx_relay), kept_by_block, fee, tx_weight, tg_h ? tg_h - 1 : 0, max_used_block_height);",
             1,
         )
         tx_pool_cpp.write_text(patched, encoding="utf-8")
