@@ -1,17 +1,30 @@
 #!/usr/bin/env python3
-"""Apply TraceGrove's non-consensus telemetry hooks & IBD Key-Image Bloom Filter to Monero v0.18.5.1.
+"""Apply TraceGrove's non-consensus telemetry hooks (v2) & IBD Key-Image Bloom Filter to Monero v0.18.5.1.
 
 Strictly non-consensus, read/acceleration instrumentation (ZERO consensus changes, ZERO peer IPs!):
   1. Logs rejected double-spend / conflicting transactions in tx_memory_pool::add_tx
      (tx_hash, conflict type, key_images, absolute ring offsets) to
      /var/lib/monero/telemetry/daemon_events.jsonl so same-key_image decoy-resampling
      ring intersections can be studied.
-  2. Logs tx_pool_add relay_method (local/fluff/stem/forward/block) + millisecond timestamp
-     (strictly NO peer IP!) to measure mainnet Dandelion++ stem vs fluff dynamics.
-  3. Logs alternative/orphaned block additions in Blockchain::add_new_block at ms precision.
-  4. Adds a 256 MiB lock-free atomic in-memory Key-Image Bloom Filter (k=4, 2^31 bits,
+  2. Logs evicted/stuck pool transactions in tx_memory_pool::remove_stuck_transactions
+     (tx_hash, reason, weight, key_images, rings) so delayed fee-bump/retry ring
+     intersections can be detected hours later.
+  3. Logs tx_pool_add relay_method (local/fluff/stem/forward/block), existing_tx upgrade flag,
+     millisecond timestamp, and an ephemeral hourly-rotated RAM-only connection tag derived
+     strictly from the per-socket random UUID (NEVER from peer IP!) plus bounded anonymous
+     multi-hop propagation echoes (tx_relay_echo, capped at 8 sightings/tx) in core::add_new_tx
+     to measure Dandelion++ stem->fluff timing and propagation curves.
+  4. Logs live main-chain block acceptance timestamps (block_added, gated to within 6h of wall
+     clock so zero IBD overhead) and alternative/orphaned blocks (alt_block_added) in
+     Blockchain::add_new_block / handle_block_to_main_chain at ms precision.
+  5. Adds a 256 MiB lock-free atomic in-memory Key-Image Bloom Filter (k=4, 2^31 bits,
      zero false negatives) in BlockchainLMDB::has_key_image() to bypass ~99.6% of random
      m_spent_keys LMDB B-tree disk lookups during Initial Block Download (IBD) & verification.
+  6. Adds Block-Batched Parallel CLSAG Pre-Warm (`prewarm_rct_non_semantics_batch_cached`)
+     in Blockchain::handle_block_to_main_chain() so all RingCT CLSAG signatures across an
+     entire block fan out simultaneously across all CPU cores in `tools::threadpool` (instead
+     of blocking serially 1–2 inputs at a time per transaction), populating Monero's existing
+     `m_rct_ver_cache` before the untouched upstream `check_tx_inputs()` loop runs.
 """
 
 from pathlib import Path
@@ -21,10 +34,15 @@ import sys
 HELPER_HEADER = r"""#pragma once
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "string_tools.h"
 
@@ -34,6 +52,65 @@ inline int64_t now_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
+
+inline uint64_t mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+// Ephemeral RAM-only hourly-rotated tag computed strictly from Monero's per-socket random UUID
+// (context.m_connection_id), NEVER from any peer IP address. Key lives strictly in RAM and
+// rotates automatically every 3600s and on daemon restart.
+inline std::string compute_ephemeral_conn_tag(const uint8_t *uuid_bytes, size_t len) {
+  if (!uuid_bytes || len == 0) return "";
+  static std::mutex key_mtx;
+  static int64_t key_hour = -1;
+  static uint64_t k0 = 0, k1 = 0;
+  const int64_t cur_hour = now_ms() / 3600000LL;
+  uint64_t lk0, lk1;
+  {
+    std::lock_guard<std::mutex> lock(key_mtx);
+    if (cur_hour != key_hour) {
+      std::random_device rd;
+      k0 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+      k1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+      key_hour = cur_hour;
+    }
+    lk0 = k0;
+    lk1 = k1;
+  }
+  uint64_t a = lk0, b = lk1;
+  for (size_t i = 0; i < len; ++i) {
+    if ((i & 1) == 0) a = mix64(a ^ (static_cast<uint64_t>(uuid_bytes[i]) + 0x9e3779b97f4a7c15ULL * (i + 1)));
+    else b = mix64(b ^ (static_cast<uint64_t>(uuid_bytes[i]) + 0x517cc1b727220a95ULL * (i + 1)));
+  }
+  const uint32_t tag32 = static_cast<uint32_t>(mix64(a ^ mix64(b)) & 0xFFFFFFFFULL);
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%08x", tag32);
+  return std::string(buf);
+}
+
+inline std::string &tls_ephemeral_conn_tag() {
+  thread_local std::string tag;
+  return tag;
+}
+
+class ScopedEphemeralConnTag {
+public:
+  ScopedEphemeralConnTag(const uint8_t *uuid_bytes, size_t len)
+      : prev_(tls_ephemeral_conn_tag()) {
+    tls_ephemeral_conn_tag() = compute_ephemeral_conn_tag(uuid_bytes, len);
+  }
+  ~ScopedEphemeralConnTag() {
+    tls_ephemeral_conn_tag() = prev_;
+  }
+private:
+  std::string prev_;
+};
 
 inline void write_jsonl(const std::string &line) {
   static std::mutex mtx;
@@ -45,11 +122,8 @@ inline void write_jsonl(const std::string &line) {
   }
 }
 
-inline void log_double_spend_tx(const crypto::hash &tx_hash, const cryptonote::transaction &tx, const char *reason) {
-  std::ostringstream os;
-  os << "{\"event\":\"double_spend_rejected\",\"ts_ms\":" << now_ms()
-     << ",\"tx_hash\":\"" << epee::string_tools::pod_to_hex(tx_hash) << "\""
-     << ",\"reason\":\"" << reason << "\",\"key_images\":[";
+inline void append_tx_rings_json(std::ostringstream &os, const cryptonote::transaction_prefix &tx) {
+  os << ",\"key_images\":[";
   bool first_ki = true;
   for (const auto &in : tx.vin) {
     if (in.type() != typeid(cryptonote::txin_to_key)) continue;
@@ -74,20 +148,95 @@ inline void log_double_spend_tx(const crypto::hash &tx_hash, const cryptonote::t
     }
     os << "]";
   }
-  os << "]}";
+  os << "]";
+}
+
+inline void log_double_spend_tx(const crypto::hash &tx_hash, const cryptonote::transaction_prefix &tx, const char *reason) {
+  std::ostringstream os;
+  os << "{\"event\":\"double_spend_rejected\",\"ts_ms\":" << now_ms()
+     << ",\"tx_hash\":\"" << epee::string_tools::pod_to_hex(tx_hash) << "\""
+     << ",\"reason\":\"" << reason << "\"";
+  append_tx_rings_json(os, tx);
+  os << "}";
   write_jsonl(os.str());
 }
 
-inline void log_tx_pool_add(const crypto::hash &tx_hash, int relay_method, bool kept_by_block, uint64_t fee, uint64_t weight, uint64_t tip_height, uint64_t max_used_height) {
+inline void log_tx_evicted(const crypto::hash &tx_hash, const cryptonote::transaction_prefix &tx, const char *reason, uint64_t weight) {
+  std::ostringstream os;
+  os << "{\"event\":\"tx_evicted\",\"ts_ms\":" << now_ms()
+     << ",\"tx_hash\":\"" << epee::string_tools::pod_to_hex(tx_hash) << "\""
+     << ",\"reason\":\"" << reason << "\""
+     << ",\"weight\":" << weight;
+  append_tx_rings_json(os, tx);
+  os << "}";
+  write_jsonl(os.str());
+}
+
+inline void log_tx_pool_add(const crypto::hash &tx_hash, int relay_method, bool kept_by_block, uint64_t fee, uint64_t weight, uint64_t tip_height, uint64_t max_used_height, bool existing_tx = false) {
+  const std::string &ptag = tls_ephemeral_conn_tag();
   std::ostringstream os;
   os << "{\"event\":\"tx_pool_add\",\"ts_ms\":" << now_ms()
      << ",\"tx_hash\":\"" << epee::string_tools::pod_to_hex(tx_hash) << "\""
      << ",\"relay_method\":" << relay_method
      << ",\"kept_by_block\":" << (kept_by_block ? "true" : "false")
+     << ",\"existing_tx\":" << (existing_tx ? "true" : "false")
+     << ",\"ephemeral_peer_tag\":\"" << ptag << "\""
      << ",\"fee\":" << fee
      << ",\"weight\":" << weight
      << ",\"tip_height\":" << tip_height
      << ",\"max_used_height\":" << max_used_height << "}";
+  write_jsonl(os.str());
+}
+
+// Bounded multi-hop propagation echo tracker: logs up to 8 duplicate P2P announcements
+// per tx (using ephemeral hourly RAM-only connection tags, zero IPs) in an LRU cap of 4096 txs.
+inline void log_tx_relay_echo(const crypto::hash &tx_hash, int relay_method) {
+  static std::mutex echo_mtx;
+  static std::unordered_map<std::string, uint32_t> echo_counts;
+  static std::deque<std::string> echo_fifo;
+  static constexpr size_t MAX_TRACKED_TXS = 4096;
+  static constexpr uint32_t MAX_ECHOES_PER_TX = 8;
+
+  const std::string h = epee::string_tools::pod_to_hex(tx_hash);
+  uint32_t seq = 0;
+  {
+    std::lock_guard<std::mutex> lock(echo_mtx);
+    auto it = echo_counts.find(h);
+    if (it == echo_counts.end()) {
+      if (echo_fifo.size() >= MAX_TRACKED_TXS) {
+        echo_counts.erase(echo_fifo.front());
+        echo_fifo.pop_front();
+      }
+      echo_fifo.push_back(h);
+      echo_counts[h] = 2;  // seq=1 is initial tx_pool_add
+      seq = 2;
+    } else {
+      if (it->second >= MAX_ECHOES_PER_TX + 1) return;
+      it->second += 1;
+      seq = it->second;
+    }
+  }
+  const std::string &ptag = tls_ephemeral_conn_tag();
+  std::ostringstream os;
+  os << "{\"event\":\"tx_relay_echo\",\"ts_ms\":" << now_ms()
+     << ",\"tx_hash\":\"" << h << "\""
+     << ",\"seq\":" << seq
+     << ",\"relay_method\":" << relay_method
+     << ",\"ephemeral_peer_tag\":\"" << ptag << "\"}";
+  write_jsonl(os.str());
+}
+
+inline void log_block_added_if_live(const crypto::hash &block_hash, uint64_t height, uint64_t block_timestamp, size_t tx_count, uint64_t block_weight) {
+  const int64_t ts = now_ms();
+  const int64_t diff = ts - static_cast<int64_t>(block_timestamp) * 1000LL;
+  if (diff < -21600000LL || diff > 21600000LL) return;
+  std::ostringstream os;
+  os << "{\"event\":\"block_added\",\"ts_ms\":" << ts
+     << ",\"block_hash\":\"" << epee::string_tools::pod_to_hex(block_hash) << "\""
+     << ",\"height\":" << height
+     << ",\"block_timestamp\":" << block_timestamp
+     << ",\"tx_count\":" << tx_count
+     << ",\"block_weight\":" << block_weight << "}";
   write_jsonl(os.str());
 }
 
@@ -297,7 +446,7 @@ def main():
         tx_pool_cpp.write_text(patched, encoding="utf-8")
         print(f"Patched double-spend telemetry hooks in {tx_pool_cpp}")
 
-    # Hook 2: tx_pool_add relay_method telemetry (Dandelion++ stem vs fluff, zero peer IPs)
+    # Hook 2: tx_pool_add relay_method telemetry (Dandelion++ stem vs fluff, ephemeral UUID tag, zero peer IPs)
     text = tx_pool_cpp.read_text(encoding="utf-8")
     if "log_tx_pool_add" not in text:
         add_anchor = "tvc.m_added_to_pool = !existing_tx;"
@@ -305,13 +454,51 @@ def main():
             raise RuntimeError("Could not find tvc.m_added_to_pool = !existing_tx; in tx_pool.cpp")
         patched = text.replace(
             add_anchor,
-            add_anchor + "\n        const uint64_t tg_h = m_blockchain.get_current_blockchain_height();\n        tracegrove_telemetry::log_tx_pool_add(id, static_cast<int>(tx_relay), kept_by_block, fee, tx_weight, tg_h ? tg_h - 1 : 0, max_used_block_height);",
+            add_anchor + "\n        const uint64_t tg_h = m_blockchain.get_current_blockchain_height();\n        tracegrove_telemetry::log_tx_pool_add(id, static_cast<int>(tx_relay), kept_by_block, fee, tx_weight, tg_h ? tg_h - 1 : 0, max_used_block_height, existing_tx);",
             1,
         )
         tx_pool_cpp.write_text(patched, encoding="utf-8")
         print(f"Patched tx_pool_add Dandelion++ telemetry hook in {tx_pool_cpp}")
 
-    # Hook 3: alt block added in blockchain.cpp
+    # Hook 2b: evicted / stuck pool transaction ring capture in remove_stuck_transactions()
+    patch_file(
+        tx_pool_cpp,
+        "            m_blockchain.remove_txpool_tx(txid);\n            reduce_txpool_weight(entry.second);\n            remove_transaction_keyimages(tx, txid);",
+        '            tracegrove_telemetry::log_tx_evicted(txid, tx, "stuck_timeout", entry.second);\n            m_blockchain.remove_txpool_tx(txid);\n            reduce_txpool_weight(entry.second);\n            remove_transaction_keyimages(tx, txid);',
+        "log_tx_evicted(",
+    )
+
+    # Hook 2c: anonymous multi-hop propagation echoes (t_1..t_7) in cryptonote_core.cpp::add_new_tx
+    core_cpp = root / "src/cryptonote_core/cryptonote_core.cpp"
+    patch_file(
+        core_cpp,
+        '#include "cryptonote_core.h"',
+        '#include "cryptonote_core.h"\n#include "cryptonote_core/tracegrove_telemetry.h"',
+        "tracegrove_telemetry.h",
+    )
+    patch_file(
+        core_cpp,
+        '    if(m_mempool.have_tx(tx_hash, relay_category::legacy))\n    {\n      LOG_PRINT_L2("tx " << tx_hash << "already have transaction in tx_pool");\n      return true;\n    }',
+        '    if(m_mempool.have_tx(tx_hash, relay_category::legacy))\n    {\n      tracegrove_telemetry::log_tx_relay_echo(tx_hash, static_cast<int>(tx_relay));\n      LOG_PRINT_L2("tx " << tx_hash << "already have transaction in tx_pool");\n      return true;\n    }',
+        "log_tx_relay_echo(",
+    )
+
+    # Hook 2d: scoped ephemeral hourly RAM-only connection UUID tag in cryptonote_protocol_handler.inl
+    proto_inl = root / "src/cryptonote_protocol/cryptonote_protocol_handler.inl"
+    patch_file(
+        proto_inl,
+        '#include "cryptonote_basic/cryptonote_format_utils.h"',
+        '#include "cryptonote_basic/cryptonote_format_utils.h"\n#include "cryptonote_core/tracegrove_telemetry.h"',
+        "tracegrove_telemetry.h",
+    )
+    patch_file(
+        proto_inl,
+        "    for (auto& tx : arg.txs)\n    {\n      tx_verification_context tvc{};\n      if (!m_core.handle_incoming_tx(tx, tvc, tx_relay, true)",
+        "    tracegrove_telemetry::ScopedEphemeralConnTag tg_conn_scope(context.m_connection_id.data, context.m_connection_id.size());\n    for (auto& tx : arg.txs)\n    {\n      tx_verification_context tvc{};\n      if (!m_core.handle_incoming_tx(tx, tvc, tx_relay, true)",
+        "ScopedEphemeralConnTag",
+    )
+
+    # Hook 3: alt block added & live main-chain block acceptance timestamp in blockchain.cpp
     bc_cpp = root / "src/cryptonote_core/blockchain.cpp"
     patch_file(
         bc_cpp,
@@ -331,6 +518,243 @@ def main():
         )
         bc_cpp.write_text(patched, encoding="utf-8")
         print(f"Patched alt-block telemetry hook in {bc_cpp}")
+
+    # Hook 3b: live main-chain block acceptance ms timestamp (gated to <=6h from wall clock -> zero IBD bloat)
+    patch_file(
+        bc_cpp,
+        '        << "/" << t_checktx << "/" << t_dblspnd << "/" << vmt << "/" << addblock << ")ms");\n  }\n\n  bvc.m_added_to_main_chain = true;',
+        '        << "/" << t_checktx << "/" << t_dblspnd << "/" << vmt << "/" << addblock << ")ms");\n  }\n\n  bvc.m_added_to_main_chain = true;\n  tracegrove_telemetry::log_block_added_if_live(id, new_height - 1, bl.timestamp, bl.tx_hashes.size(), cumulative_block_weight);',
+        "log_block_added_if_live(",
+    )
+
+    # Hook 5: Block-Batched Parallel CLSAG Pre-Warm across all CPU cores (zero consensus changes!)
+    tvu_h = root / "src/cryptonote_core/tx_verification_utils.h"
+    patch_file(
+        tvu_h,
+        "bool ver_non_input_consensus(const pool_supplement& ps, tx_verification_context& tvc,\n    std::uint8_t hf_version);\n\n} // namespace cryptonote",
+        """bool ver_non_input_consensus(const pool_supplement& ps, tx_verification_context& tvc,
+    std::uint8_t hf_version);
+
+void prewarm_rct_non_semantics_batch_cached(
+    std::vector<std::pair<transaction*, rct::ctkeyM>>& items,
+    rct_ver_cache_t& cache,
+    std::uint8_t rct_type_to_cache);
+
+} // namespace cryptonote""",
+        "prewarm_rct_non_semantics_batch_cached(",
+    )
+
+    tvu_cpp = root / "src/cryptonote_core/tx_verification_utils.cpp"
+    patch_file(
+        tvu_cpp,
+        '#include "ringct/rctSigs.h"',
+        '#include "ringct/rctSigs.h"\n#include "common/threadpool.h"\n#include "device/device.hpp"',
+        '"common/threadpool.h"',
+    )
+    patch_file(
+        tvu_cpp,
+        "    // Cache the hard fork version on success\n    if (verified)\n        ps.nic_verified_hf_version = hf_version;\n\n    return verified;\n}\n\n} // namespace cryptonote",
+        """    // Cache the hard fork version on success
+    if (verified)
+        ps.nic_verified_hf_version = hf_version;
+
+    return verified;
+}
+
+void prewarm_rct_non_semantics_batch_cached(
+    std::vector<std::pair<transaction*, rct::ctkeyM>>& items,
+    rct_ver_cache_t& cache,
+    const std::uint8_t rct_type_to_cache)
+{
+    if (items.size() < 2)
+        return;
+
+    struct PreparedTx {
+        transaction* tx;
+        crypto::hash mixring_hash;
+        rct::key message;
+        size_t job_begin;
+        size_t job_count;
+    };
+    struct ClsagJob {
+        size_t tx_slot;
+        size_t in_idx;
+    };
+
+    std::vector<PreparedTx> prepared;
+    prepared.reserve(items.size());
+    std::vector<ClsagJob> jobs;
+
+    for (auto& item : items)
+    {
+        transaction* tx = item.first;
+        const rct::ctkeyM& mix_ring = item.second;
+        if (!tx || tx->pruned || tx->version != 2 || tx->rct_signatures.type != rct_type_to_cache)
+            continue;
+        if (!rct::is_rct_clsag(tx->rct_signatures.type))
+            continue;
+        const crypto::hash tx_mixring_hash = calc_tx_mixring_hash(*tx, mix_ring);
+        if (cache.has(tx_mixring_hash))
+            continue;
+        const crypto::hash tx_prefix_hash = get_transaction_prefix_hash(*tx);
+        if (!Blockchain::expand_transaction_2(*tx, tx_prefix_hash, mix_ring))
+            continue;
+        const rct::rctSig& rv = tx->rct_signatures;
+        if (rv.mixRing != mix_ring)
+            continue;
+        if (rv.p.CLSAGs.size() != tx->vin.size() || rv.p.pseudoOuts.size() != rv.mixRing.size())
+            continue;
+        bool ki_ok = true;
+        for (size_t n = 0; n < rv.p.CLSAGs.size(); ++n)
+        {
+            if (tx->vin[n].type() != typeid(txin_to_key)) { ki_ok = false; break; }
+            const crypto::key_image& nth_vin_image = boost::get<txin_to_key>(tx->vin[n]).k_image;
+            if (0 != memcmp(&nth_vin_image, &rv.p.CLSAGs[n].I, 32)) { ki_ok = false; break; }
+        }
+        if (!ki_ok)
+            continue;
+        const rct::key message = rct::get_pre_mlsag_hash(rv, hw::get_device("default"));
+        const size_t slot = prepared.size();
+        const size_t jb = jobs.size();
+        for (size_t j = 0; j < rv.mixRing.size(); ++j)
+            jobs.push_back({slot, j});
+        prepared.push_back({tx, tx_mixring_hash, message, jb, rv.mixRing.size()});
+    }
+
+    if (jobs.size() < 2)
+        return;
+
+    tools::threadpool& tpool = tools::threadpool::getInstanceForCompute();
+    tools::threadpool::waiter waiter(tpool);
+    std::vector<uint8_t> job_ok(jobs.size(), 0);
+    for (size_t k = 0; k < jobs.size(); ++k)
+    {
+        tpool.submit(&waiter, [&, k] {
+            try
+            {
+                const auto& jb = jobs[k];
+                const auto& pt = prepared[jb.tx_slot];
+                const rct::rctSig& rv = pt.tx->rct_signatures;
+                job_ok[k] = rct::verRctCLSAGSimple(pt.message, rv.p.CLSAGs[jb.in_idx], rv.mixRing[jb.in_idx], rv.p.pseudoOuts[jb.in_idx]) ? 1 : 0;
+            }
+            catch (...)
+            {
+                job_ok[k] = 0;
+            }
+        });
+    }
+    if (!waiter.wait())
+        return;
+
+    for (const auto& pt : prepared)
+    {
+        bool all_ok = true;
+        for (size_t k = pt.job_begin; k < pt.job_begin + pt.job_count; ++k)
+        {
+            if (!job_ok[k]) { all_ok = false; break; }
+        }
+        if (all_ok)
+            cache.add(pt.mixring_hash);
+    }
+}
+
+} // namespace cryptonote""",
+        "void prewarm_rct_non_semantics_batch_cached(",
+    )
+
+    # Hook 5b: Wire block-batched parallel CLSAG pre-warm right before untouched check_tx_inputs loop in blockchain.cpp
+    patch_file(
+        bc_cpp,
+        """    TIME_MEASURE_START(cc);
+
+#if defined(PER_BLOCK_CHECKPOINT)
+    if (!fast_check)
+#endif
+    {
+      // validate that transaction inputs and the keys spending them are correct.
+      tx_verification_context tvc;
+      if(!check_tx_inputs(tx, tvc))
+      {
+        MERROR_VER("Block with id: " << id  << " has at least one transaction (id: " << tx_id << ") with wrong inputs.");
+
+        //TODO: why is this done?  make sure that keeping invalid blocks makes sense.
+        add_block_as_invalid(bl, id);
+        MERROR_VER("Block with id " << id << " added as invalid because of wrong inputs in transactions");
+        bvc.m_verifivation_failed = true;
+        return_txs_to_pool();
+        return false;
+      }
+    }
+
+    TIME_MEASURE_FINISH(cc);
+    t_checktx += cc;
+    fee_summary += fee;
+    cumulative_block_weight += tx_weight;
+  }""",
+        """    fee_summary += fee;
+    cumulative_block_weight += tx_weight;
+  }
+
+  TIME_MEASURE_START(cc_all);
+#if defined(PER_BLOCK_CHECKPOINT)
+  if (!fast_check)
+#endif
+  {
+    // Pre-warm m_rct_ver_cache across all block transactions in parallel across all CPU cores
+    // (LMDB pubkey lookups stay strictly single-threaded on the main thread inside rtxn_guard).
+    if (txs.size() >= 2 && hf_version >= HF_VERSION_BULLETPROOF_PLUS)
+    {
+      std::vector<std::pair<transaction*, rct::ctkeyM>> batch_items;
+      batch_items.reserve(txs.size());
+      for (size_t ti = 0; ti < txs.size(); ++ti)
+      {
+        transaction& btx = txs[ti].first;
+        if (btx.version != 2 || btx.pruned || btx.rct_signatures.type != rct::RCTTypeBulletproofPlus)
+          continue;
+        rct::ctkeyM pubkeys(btx.vin.size());
+        const crypto::hash tx_prefix_hash = get_transaction_prefix_hash(btx);
+        uint64_t dummy_max_h = 0;
+        bool inputs_ok = !btx.vin.empty();
+        for (size_t si = 0; si < btx.vin.size(); ++si)
+        {
+          if (btx.vin[si].type() != typeid(txin_to_key)) { inputs_ok = false; break; }
+          const txin_to_key& in_to_key = boost::get<txin_to_key>(btx.vin[si]);
+          if (in_to_key.key_offsets.empty() || have_tx_keyimg_as_spent(in_to_key.k_image)) { inputs_ok = false; break; }
+          if (!check_tx_input(btx.version, in_to_key, tx_prefix_hash, std::vector<crypto::signature>(), btx.rct_signatures, pubkeys[si], &dummy_max_h, hf_version))
+          {
+            inputs_ok = false;
+            break;
+          }
+        }
+        if (inputs_ok)
+          batch_items.emplace_back(&btx, std::move(pubkeys));
+      }
+      prewarm_rct_non_semantics_batch_cached(batch_items, m_rct_ver_cache, rct::RCTTypeBulletproofPlus);
+    }
+
+    // Untouched upstream serial consensus verification loop (hits warm m_rct_ver_cache for valid CLSAGs)
+    for (size_t ti = 0; ti < txs.size(); ++ti)
+    {
+      transaction& tx = txs[ti].first;
+      const crypto::hash& tx_id = std::get<0>(txs_meta[ti]);
+      tx_verification_context tvc;
+      if(!check_tx_inputs(tx, tvc))
+      {
+        MERROR_VER("Block with id: " << id  << " has at least one transaction (id: " << tx_id << ") with wrong inputs.");
+
+        //TODO: why is this done?  make sure that keeping invalid blocks makes sense.
+        add_block_as_invalid(bl, id);
+        MERROR_VER("Block with id " << id << " added as invalid because of wrong inputs in transactions");
+        bvc.m_verifivation_failed = true;
+        return_txs_to_pool();
+        return false;
+      }
+    }
+  }
+  TIME_MEASURE_FINISH(cc_all);
+  t_checktx += cc_all;""",
+        "prewarm_rct_non_semantics_batch_cached(batch_items",
+    )
 
     # Hook 4: 256 MiB In-Memory Spent Key-Image Bloom Filter in BlockchainLMDB
     bloom_hdr = root / "src/blockchain_db/lmdb/ki_bloom_filter.h"

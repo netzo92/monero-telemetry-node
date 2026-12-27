@@ -79,15 +79,58 @@ def summarize_telemetry_db(db_path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         summary = {"available": True, "tables": sorted(tables)}
-        for tbl in ("mempool_txs", "mempool_fee_snapshots", "broadcast_bursts", "alt_blocks", "block_arrivals", "key_image_collisions", "daemon_events"):
+        for tbl in ("mempool_txs", "mempool_fee_snapshots", "broadcast_bursts", "alt_blocks", "block_arrivals", "key_image_collisions", "daemon_events", "tx_relay_echoes", "evicted_txs", "block_template_audits"):
             if tbl in tables:
                 summary[f"{tbl}_count"] = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
         if "daemon_events" in tables:
             summary["daemon_event_breakdown"] = dict(conn.execute("SELECT event_type, COUNT(*) FROM daemon_events GROUP BY event_type").fetchall())
+            de_cols = {r[1] for r in conn.execute("PRAGMA table_info(daemon_events)")}
+            if "payload_json" in de_cols:
+                bloom_row = conn.execute(
+                    "SELECT payload_json FROM daemon_events WHERE event_type='ki_bloom_stats' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if bloom_row:
+                    b = json.loads(bloom_row[0])
+                    fm = int(b.get("fast_misses") or 0)
+                    ft = int(b.get("fallthroughs") or 0)
+                    tot = fm + ft
+                    summary["ki_bloom_latest"] = {
+                        "inserted": int(b.get("inserted") or 0),
+                        "fast_misses": fm,
+                        "fallthroughs": ft,
+                        "miss_avoidance_pct": round(100.0 * fm / tot, 4) if tot else None,
+                    }
         if "mempool_txs" in tables:
             summary["relay_method_breakdown"] = {
                 str(k): v for k, v in conn.execute("SELECT relay_method, COUNT(*) FROM mempool_txs GROUP BY relay_method").fetchall()
             }
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(mempool_txs)")}
+            if "is_unlock_cliff" in cols:
+                summary["unlock_cliff_txs_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM mempool_txs WHERE is_unlock_cliff = 1"
+                ).fetchone()[0]
+            if "sub_block_latency_ms" in cols:
+                lats = [r[0] for r in conn.execute("SELECT sub_block_latency_ms FROM mempool_txs WHERE sub_block_latency_ms IS NOT NULL")]
+                summary["sub_block_latency_p50_ms"] = percentile(lats, 0.5)
+                summary["sub_block_latency_p95_ms"] = percentile(lats, 0.95)
+                if "is_unlock_cliff" in cols:
+                    cl_lats = [r[0] for r in conn.execute("SELECT sub_block_latency_ms FROM mempool_txs WHERE is_unlock_cliff = 1 AND sub_block_latency_ms IS NOT NULL")]
+                    summary["unlock_cliff_latency_p50_ms"] = percentile(cl_lats, 0.5)
+            if "stem_to_fluff_ms" in cols:
+                s2f = [r[0] for r in conn.execute("SELECT stem_to_fluff_ms FROM mempool_txs WHERE stem_to_fluff_ms IS NOT NULL")]
+                summary["stem_to_fluff_count"] = len(s2f)
+                summary["stem_to_fluff_p50_ms"] = percentile(s2f, 0.5)
+        if "block_template_audits" in tables:
+            row = conn.execute(
+                "SELECT SUM(block_tx_count), SUM(unseen_in_mempool_count), SUM(excluded_eligible_count) FROM block_template_audits"
+            ).fetchone()
+            if row and row[0]:
+                summary["block_template_summary"] = {
+                    "audited_block_txs": int(row[0]),
+                    "unseen_direct_to_miner_txs": int(row[1] or 0),
+                    "direct_to_miner_pct": round(100.0 * (row[1] or 0) / row[0], 4),
+                    "excluded_eligible_txs_total": int(row[2] or 0),
+                }
         if "key_image_collisions" in tables:
             summary["deterministic_spend_exposures"] = conn.execute(
                 "SELECT COUNT(*) FROM key_image_collisions WHERE deterministic_spend_exposed = 1"

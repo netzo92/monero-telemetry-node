@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS mempool_txs(
   last_seen_ms INTEGER NOT NULL,
   daemon_admit_ms INTEGER,
   relay_method INTEGER,
+  ephemeral_peer_tag TEXT,
+  stem_to_fluff_ms INTEGER,
+  sub_block_latency_ms INTEGER,
+  is_unlock_cliff INTEGER DEFAULT 0,
   node_receive_time INTEGER,
   tip_height_at_broadcast INTEGER,
   max_used_block_height INTEGER,
@@ -49,6 +53,42 @@ CREATE TABLE IF NOT EXISTS mempool_txs(
   extra_hex TEXT,
   key_images_json TEXT NOT NULL,
   rings_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tx_relay_echoes(
+  id INTEGER PRIMARY KEY,
+  tx_hash TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  ts_ms INTEGER NOT NULL,
+  relay_method INTEGER,
+  ephemeral_peer_tag TEXT,
+  delta_from_first_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_relay_echo_tx ON tx_relay_echoes(tx_hash, seq);
+CREATE TABLE IF NOT EXISTS evicted_txs(
+  tx_hash TEXT PRIMARY KEY,
+  evicted_ms INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  weight INTEGER,
+  first_seen_ms INTEGER,
+  residency_ms INTEGER,
+  fee_per_byte REAL,
+  key_images_json TEXT NOT NULL,
+  rings_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS block_template_audits(
+  height INTEGER PRIMARY KEY,
+  block_hash TEXT NOT NULL,
+  arrival_ms INTEGER NOT NULL,
+  daemon_added_ms INTEGER,
+  block_weight INTEGER,
+  block_tx_count INTEGER NOT NULL,
+  unseen_in_mempool_count INTEGER NOT NULL,
+  unseen_tx_hashes_json TEXT NOT NULL,
+  excluded_eligible_count INTEGER NOT NULL,
+  excluded_min_fpb REAL,
+  excluded_median_fpb REAL,
+  included_min_fpb REAL,
+  included_median_fpb REAL
 );
 CREATE TABLE IF NOT EXISTS mempool_fee_snapshots(
   id INTEGER PRIMARY KEY,
@@ -108,6 +148,8 @@ CREATE TABLE IF NOT EXISTS block_arrivals(
   prev_hash TEXT,
   block_timestamp INTEGER NOT NULL,
   arrival_ms INTEGER NOT NULL,
+  daemon_added_ms INTEGER,
+  block_weight INTEGER,
   clock_skew_ms INTEGER NOT NULL,
   tx_count INTEGER NOT NULL,
   miner_extra_hex TEXT,
@@ -176,6 +218,8 @@ class TelemetryCollector:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.last_height = None
         self.events_offset = 0
+        self.active_mempool = {}  # tx_hash -> {fee_per_byte, weight, first_seen_ms, max_used_block_height, key_images, rings}
+        self.live_block_added_ms = {}  # height -> (ts_ms, block_weight)
         with closing(self.connect()) as conn, conn:
             conn.executescript(SCHEMA)
             self._migrate_schema(conn)
@@ -189,6 +233,10 @@ class TelemetryCollector:
         additions = [
             ("daemon_admit_ms", "INTEGER"),
             ("relay_method", "INTEGER"),
+            ("ephemeral_peer_tag", "TEXT"),
+            ("stem_to_fluff_ms", "INTEGER"),
+            ("sub_block_latency_ms", "INTEGER"),
+            ("is_unlock_cliff", "INTEGER DEFAULT 0"),
             ("tip_height_at_broadcast", "INTEGER"),
             ("max_used_block_height", "INTEGER"),
             ("fee_per_byte", "REAL"),
@@ -199,6 +247,10 @@ class TelemetryCollector:
         for col, col_type in additions:
             if col not in existing_cols:
                 conn.execute(f"ALTER TABLE mempool_txs ADD COLUMN {col} {col_type}")
+        ba_cols = {row[1] for row in conn.execute("PRAGMA table_info(block_arrivals)")}
+        for col, col_type in (("daemon_added_ms", "INTEGER"), ("block_weight", "INTEGER")):
+            if col not in ba_cols:
+                conn.execute(f"ALTER TABLE block_arrivals ADD COLUMN {col} {col_type}")
 
     def connect(self):
         conn = sqlite3.connect(self.db_path, timeout=30)
@@ -324,17 +376,103 @@ class TelemetryCollector:
                     (ev_type, ts_ms, tx_hash, json.dumps(ev)),
                 )
                 ingested += 1
-                if ev_type == "tx_pool_add" and tx_hash:
+                if ev_type == "block_added":
+                    bh = ev.get("height")
+                    if isinstance(bh, int):
+                        bw = ev.get("block_weight")
+                        self.live_block_added_ms[bh] = (ts_ms, bw)
+                        if len(self.live_block_added_ms) > 256:
+                            oldest_h = min(self.live_block_added_ms)
+                            del self.live_block_added_ms[oldest_h]
+                        conn.execute(
+                            "UPDATE block_arrivals SET daemon_added_ms=COALESCE(daemon_added_ms, ?), "
+                            "block_weight=COALESCE(block_weight, ?) WHERE height=?",
+                            (ts_ms, bw, bh),
+                        )
+                elif ev_type == "tx_pool_add" and tx_hash:
                     relay_method = ev.get("relay_method")
-                    self._record_burst_candidate(conn, tx_hash, ts_ms, relay_method, ev.get("fee"), ev.get("weight"))
+                    ptag = ev.get("ephemeral_peer_tag") or None
+                    existing_flag = bool(ev.get("existing_tx"))
+                    tip_h = ev.get("tip_height")
+                    max_used_h = ev.get("max_used_height")
+                    sub_lat = None
+                    if isinstance(tip_h, int):
+                        ref = self.live_block_added_ms.get(tip_h)
+                        if ref is None:
+                            ba_row = conn.execute(
+                                "SELECT COALESCE(daemon_added_ms, arrival_ms) FROM block_arrivals WHERE height=?",
+                                (tip_h,),
+                            ).fetchone()
+                            if ba_row and ba_row[0] is not None:
+                                sub_lat = max(0, ts_ms - int(ba_row[0]))
+                        else:
+                            sub_lat = max(0, ts_ms - int(ref[0]))
+                    unlock_cliff = 1 if (isinstance(tip_h, int) and isinstance(max_used_h, int) and (tip_h - max_used_h) == 10) else 0
+                    if not existing_flag:
+                        self._record_burst_candidate(conn, tx_hash, ts_ms, relay_method, ev.get("fee"), ev.get("weight"))
+                    else:
+                        # Dandelion++ stem -> fluff relay upgrade on an existing pool tx!
+                        first_row = conn.execute(
+                            "SELECT ts_ms FROM daemon_events WHERE event_type='tx_pool_add' AND tx_hash=? ORDER BY id ASC LIMIT 1",
+                            (tx_hash,),
+                        ).fetchone()
+                        if first_row:
+                            s2f = max(0, ts_ms - int(first_row[0]))
+                            conn.execute(
+                                "UPDATE mempool_txs SET stem_to_fluff_ms=COALESCE(stem_to_fluff_ms, ?) WHERE tx_hash=?",
+                                (s2f, tx_hash),
+                            )
                     conn.execute(
                         "UPDATE mempool_txs SET daemon_admit_ms=COALESCE(daemon_admit_ms, ?), "
                         "relay_method=COALESCE(relay_method, ?), "
+                        "ephemeral_peer_tag=COALESCE(ephemeral_peer_tag, ?), "
+                        "sub_block_latency_ms=COALESCE(sub_block_latency_ms, ?), "
+                        "is_unlock_cliff=MAX(COALESCE(is_unlock_cliff, 0), ?), "
                         "tip_height_at_broadcast=COALESCE(tip_height_at_broadcast, ?), "
                         "max_used_block_height=COALESCE(max_used_block_height, ?) "
                         "WHERE tx_hash=?",
-                        (ts_ms, relay_method, ev.get("tip_height"), ev.get("max_used_height"), tx_hash),
+                        (ts_ms, relay_method, ptag, sub_lat, unlock_cliff, tip_h, max_used_h, tx_hash),
                     )
+                elif ev_type == "tx_relay_echo" and tx_hash:
+                    seq = int(ev.get("seq") or 2)
+                    relay_method = ev.get("relay_method")
+                    ptag = ev.get("ephemeral_peer_tag") or None
+                    first_row = conn.execute(
+                        "SELECT COALESCE(daemon_admit_ms, first_seen_ms) FROM mempool_txs WHERE tx_hash=?",
+                        (tx_hash,),
+                    ).fetchone()
+                    if not first_row:
+                        first_row = conn.execute(
+                            "SELECT ts_ms FROM daemon_events WHERE event_type='tx_pool_add' AND tx_hash=? ORDER BY id ASC LIMIT 1",
+                            (tx_hash,),
+                        ).fetchone()
+                    delta_ms = max(0, ts_ms - int(first_row[0])) if (first_row and first_row[0] is not None) else None
+                    conn.execute(
+                        "INSERT INTO tx_relay_echoes(tx_hash, seq, ts_ms, relay_method, ephemeral_peer_tag, delta_from_first_ms) VALUES (?,?,?,?,?,?)",
+                        (tx_hash, seq, ts_ms, relay_method, ptag, delta_ms),
+                    )
+                elif ev_type == "tx_evicted" and tx_hash:
+                    kis = ev.get("key_images") or []
+                    rings = ev.get("rings") or []
+                    prev_row = conn.execute(
+                        "SELECT first_seen_ms, fee_per_byte FROM mempool_txs WHERE tx_hash=?",
+                        (tx_hash,),
+                    ).fetchone()
+                    first_seen = int(prev_row[0]) if prev_row else None
+                    fpb = prev_row[1] if prev_row else None
+                    residency = max(0, ts_ms - first_seen) if first_seen is not None else None
+                    conn.execute(
+                        """INSERT OR REPLACE INTO evicted_txs
+                           (tx_hash, evicted_ms, reason, weight, first_seen_ms, residency_ms, fee_per_byte, key_images_json, rings_json)
+                           VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (tx_hash, ts_ms, str(ev.get("reason") or "evicted"), ev.get("weight"),
+                         first_seen, residency, fpb, json.dumps(kis), json.dumps(rings)),
+                    )
+                    for ki, ring in zip(kis, rings):
+                        if isinstance(ki, str) and isinstance(ring, list) and ring:
+                            self.record_ring_and_check_collision(
+                                conn, ki, tx_hash, "evicted_tx", ring, ts_ms
+                            )
                 elif ev_type == "double_spend_rejected" and tx_hash:
                     kis = ev.get("key_images") or []
                     rings = ev.get("rings") or []
@@ -387,16 +525,28 @@ class TelemetryCollector:
                         round(fee_rates[-1], 3) if fee_rates else None,
                     ),
                 )
+        current_pool = {}
         for tx in txs:
             tx_hash = (tx.get("id_hash") or "").lower()
             if not tx_hash:
                 continue
-            existing = conn.execute("SELECT first_seen_ms FROM mempool_txs WHERE tx_hash=?", (tx_hash,)).fetchone()
+            fee = tx.get("fee")
+            weight = tx.get("weight")
+            fpb = round(fee / float(weight), 3) if isinstance(fee, int) and isinstance(weight, int) and weight > 0 else None
+            existing = conn.execute("SELECT first_seen_ms, max_used_block_height, key_images_json, rings_json FROM mempool_txs WHERE tx_hash=?", (tx_hash,)).fetchone()
             if existing:
                 conn.execute(
                     "UPDATE mempool_txs SET last_seen_ms=?, double_spend_seen=MAX(double_spend_seen, ?), relayed=MAX(relayed, ?) WHERE tx_hash=?",
                     (ts_ms, int(bool(tx.get("double_spend_seen"))), int(bool(tx.get("relayed"))), tx_hash),
                 )
+                current_pool[tx_hash] = {
+                    "fee_per_byte": fpb,
+                    "weight": weight,
+                    "first_seen_ms": int(existing[0]),
+                    "max_used_block_height": existing[1],
+                    "key_images_json": existing[2],
+                    "rings_json": existing[3],
+                }
                 continue
             tx_json_str = tx.get("tx_json")
             if not tx_json_str:
@@ -406,9 +556,6 @@ class TelemetryCollector:
             except ValueError:
                 continue
             kis, rings, extra_hex = extract_tx_rings(parsed)
-            fee = tx.get("fee")
-            weight = tx.get("weight")
-            fpb = round(fee / float(weight), 3) if isinstance(fee, int) and isinstance(weight, int) and weight > 0 else None
             pct = None
             if fpb is not None and fee_rates:
                 below = sum(1 for r in fee_rates if r <= fpb)
@@ -418,22 +565,45 @@ class TelemetryCollector:
                 (tx_hash,),
             ).fetchone()
             daemon_admit_ms = int(ev_row[0]) if ev_row else None
-            relay_method = json.loads(ev_row[1]).get("relay_method") if ev_row else None
+            ev_payload = json.loads(ev_row[1]) if ev_row else {}
+            relay_method = ev_payload.get("relay_method")
+            ptag = ev_payload.get("ephemeral_peer_tag") or None
             max_used_h = tx.get("max_used_block_height")
+            ref_tip = ev_payload.get("tip_height") if isinstance(ev_payload.get("tip_height"), int) else tip_height
+            sub_lat = None
+            admit_ref = daemon_admit_ms if daemon_admit_ms is not None else ts_ms
+            if isinstance(ref_tip, int):
+                blk_ref = self.live_block_added_ms.get(ref_tip)
+                if blk_ref is not None:
+                    sub_lat = max(0, admit_ref - int(blk_ref[0]))
+                else:
+                    ba_row = conn.execute(
+                        "SELECT COALESCE(daemon_added_ms, arrival_ms) FROM block_arrivals WHERE height=?",
+                        (ref_tip,),
+                    ).fetchone()
+                    if ba_row and ba_row[0] is not None:
+                        sub_lat = max(0, admit_ref - int(ba_row[0]))
+            unlock_cliff = 1 if (isinstance(ref_tip, int) and isinstance(max_used_h, int) and (ref_tip - max_used_h) == 10) else 0
+            kis_json = json.dumps(kis)
+            rings_json = json.dumps(rings)
             conn.execute(
                 """INSERT INTO mempool_txs
                    (tx_hash, first_seen_ms, last_seen_ms, daemon_admit_ms, relay_method,
+                    ephemeral_peer_tag, sub_block_latency_ms, is_unlock_cliff,
                     node_receive_time, tip_height_at_broadcast, max_used_block_height,
                     fee, weight, fee_per_byte, pool_size_at_sighting, pool_fee_percentile,
                     pool_median_fee_per_byte, double_spend_seen, relayed,
                     input_count, output_count, extra_hex, key_images_json, rings_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     tx_hash,
                     ts_ms,
                     ts_ms,
                     daemon_admit_ms,
                     relay_method,
+                    ptag,
+                    sub_lat,
+                    unlock_cliff,
                     tx.get("receive_time"),
                     tip_height,
                     max_used_h,
@@ -448,12 +618,41 @@ class TelemetryCollector:
                     len(parsed.get("vin", [])),
                     len(parsed.get("vout", [])),
                     extra_hex,
-                    json.dumps(kis),
-                    json.dumps(rings),
+                    kis_json,
+                    rings_json,
                 ),
             )
+            current_pool[tx_hash] = {
+                "fee_per_byte": fpb,
+                "weight": weight,
+                "first_seen_ms": ts_ms,
+                "max_used_block_height": max_used_h,
+                "key_images_json": kis_json,
+                "rings_json": rings_json,
+            }
             for ki, ring in zip(kis, rings):
                 self.record_ring_and_check_collision(conn, ki, tx_hash, "mempool", ring, ts_ms)
+        # Detect silent pool drops / evictions (vanished without any new block height advance)
+        if self.active_mempool and self.last_height is not None and tip_height == self.last_height:
+            for gone_h, meta in self.active_mempool.items():
+                if gone_h not in current_pool:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO evicted_txs
+                           (tx_hash, evicted_ms, reason, weight, first_seen_ms, residency_ms, fee_per_byte, key_images_json, rings_json)
+                           VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (
+                            gone_h,
+                            ts_ms,
+                            "mempool_disappeared",
+                            meta.get("weight"),
+                            meta.get("first_seen_ms"),
+                            max(0, ts_ms - int(meta["first_seen_ms"])) if meta.get("first_seen_ms") is not None else None,
+                            meta.get("fee_per_byte"),
+                            meta.get("key_images_json") or "[]",
+                            meta.get("rings_json") or "[]",
+                        ),
+                    )
+        self.active_mempool = current_pool
         return len(txs)
 
     def poll_alt_blocks(self, conn, ts_ms):
@@ -524,29 +723,75 @@ class TelemetryCollector:
             miner_extra = bytes(miner_tx.get("extra", [])).hex() if isinstance(miner_tx.get("extra"), list) else ""
             miner_vouts = len(miner_tx.get("vout") or [])
             waits = []
+            unseen_txs = []
+            included_fpbs = []
             for th in tx_hashes:
-                row = conn.execute("SELECT first_seen_ms FROM mempool_txs WHERE tx_hash=?", (th,)).fetchone()
+                row = conn.execute("SELECT first_seen_ms, fee_per_byte FROM mempool_txs WHERE tx_hash=?", (th,)).fetchone()
                 if row:
                     waits.append(max(0, ts_ms - int(row[0])))
+                    if row[1] is not None:
+                        included_fpbs.append(float(row[1]))
+                else:
+                    unseen_txs.append(th)
             median_wait = sorted(waits)[len(waits) // 2] if waits else None
             block_ts = int(hdr.get("timestamp", 0))
+            bhash = (hdr.get("hash") or "").lower()
+            blk_live = self.live_block_added_ms.get(h)
+            daemon_added_ms = blk_live[0] if blk_live else None
+            block_weight = blk_live[1] if (blk_live and blk_live[1] is not None) else hdr.get("block_weight")
             conn.execute(
                 """INSERT OR IGNORE INTO block_arrivals
-                   (height, block_hash, prev_hash, block_timestamp, arrival_ms, clock_skew_ms,
-                    tx_count, miner_extra_hex, miner_vout_count, mempool_seen_count, median_mempool_wait_ms)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   (height, block_hash, prev_hash, block_timestamp, arrival_ms, daemon_added_ms,
+                    block_weight, clock_skew_ms, tx_count, miner_extra_hex, miner_vout_count,
+                    mempool_seen_count, median_mempool_wait_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     h,
-                    (hdr.get("hash") or "").lower(),
+                    bhash,
                     (hdr.get("prev_hash") or "").lower(),
                     block_ts,
                     ts_ms,
+                    daemon_added_ms,
+                    block_weight,
                     ts_ms - block_ts * 1000,
                     len(tx_hashes),
                     miner_extra,
                     miner_vouts,
                     len(waits),
                     median_wait,
+                ),
+            )
+            # Hook #5: Direct-to-Miner ("0 ms mempool") & Eligible-but-Excluded Block-Template Audit
+            tx_set = set(tx_hashes)
+            excluded_fpbs = []
+            excluded_count = 0
+            for ph, pmeta in self.active_mempool.items():
+                if ph not in tx_set:
+                    excluded_count += 1
+                    if pmeta.get("fee_per_byte") is not None:
+                        excluded_fpbs.append(float(pmeta["fee_per_byte"]))
+            included_fpbs.sort()
+            excluded_fpbs.sort()
+            conn.execute(
+                """INSERT OR IGNORE INTO block_template_audits
+                   (height, block_hash, arrival_ms, daemon_added_ms, block_weight, block_tx_count,
+                    unseen_in_mempool_count, unseen_tx_hashes_json, excluded_eligible_count,
+                    excluded_min_fpb, excluded_median_fpb, included_min_fpb, included_median_fpb)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    h,
+                    bhash,
+                    ts_ms,
+                    daemon_added_ms,
+                    block_weight,
+                    len(tx_hashes),
+                    len(unseen_txs),
+                    json.dumps(unseen_txs),
+                    excluded_count,
+                    round(excluded_fpbs[0], 3) if excluded_fpbs else None,
+                    self._quantile(excluded_fpbs, 0.5),
+                    round(included_fpbs[0], 3) if included_fpbs else None,
+                    self._quantile(included_fpbs, 0.5),
                 ),
             )
             # Also record canonical rings for txs in this new block to catch collisions with mempool/alt blocks!
@@ -574,9 +819,9 @@ class TelemetryCollector:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_poll_ms', ?)", (str(ts_ms),))
             if info.get("synchronized"):
                 tip_height = int(info.get("height", 1)) - 1
+                self.poll_tip_arrival(conn, info, ts_ms)
                 self.poll_mempool(conn, ts_ms, tip_height=tip_height)
                 self.poll_alt_blocks(conn, ts_ms)
-                self.poll_tip_arrival(conn, info, ts_ms)
 
 
 def main():

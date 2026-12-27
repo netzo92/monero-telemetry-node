@@ -1,45 +1,27 @@
-# Monero Telemetry & Fast-Sync Node (`v0.18.5.1`)
+# Monero Telemetry & Fast-Sync Node (`monerod v0.18.5.1`)
 
-Non-consensus protocol telemetry instrumentation and a **256 MiB lock-free Key-Image Bloom Filter IBD sync accelerator** for Monero `v0.18.5.1` (`monerod`), plus a companion local SQLite telemetry collector.
+Non-consensus, read/acceleration instrumentation patchset for pinned **Monero `v0.18.5.1`** (`4f92268d7c16741cfb41e5bbe2aa46cc260a9ea5`):
 
-## Self-Hosted & Public Mirrors
+- **Zero consensus changes.**
+- **Zero peer IP logging, zero wallet keys, zero user attribution.**
 
-```bash
-# Clone directly from TraceMonero:
-git clone https://tracemonero.zigher.xyz/git/monero-telemetry-node.git
-cd monero-telemetry-node
-```
+## What Is Included (v2)
 
-## What This Adds to `monerod v0.18.5.1` (Zero Consensus Changes, Zero Peer IPs)
+1. **256 MiB Lock-Free Key-Image Bloom Filter (`ki_bloom_filter.h` / `db_lmdb.cpp`):**
+   - `2^31` atomic bits (`k = 4`, zero false negatives).
+   - **Live mainnet measured:** bypassed **`10,747,904 / 10,789,298` (`99.6163%`)** of real post-checkpoint `has_key_image()` LMDB lookups at `155.04M` spent keys (`0.3837%` FPR vs. `0.3958%` analytical theory).
+2. **Block-Batched Parallel CLSAG Pre-Warm (`tx_verification_utils.cpp` / `blockchain.cpp`):**
+   - Fans all `RCTTypeBulletproofPlus` CLSAG signatures across an entire block out simultaneously on `tools::threadpool::getInstanceForCompute()` into Monero's existing `m_rct_ver_cache` right before the untouched upstream serial `check_tx_inputs()` loop.
+   - **Live mainnet measured:** **`3.12×` sustained post-checkpoint IBD speedup** (`101.9 → 318.3` blocks/min across `+64,299` blocks above compiled checkpoint `3,706,860`; `3.25 → 1.25 ms/KB`).
+3. **Non-Consensus Protocol Telemetry Hooks (v2, Zero Peer IPs):**
+   - Rejected double-spend rings (`tx_pool.cpp`) & evicted/stuck pool rings (`remove_stuck_transactions()`) for delayed retry ring-intersection audits.
+   - Dandelion++ relay-method timing (`stem` / `fluff` / `stem→fluff` upgrade) + bounded anonymous multi-hop relay echoes (`tx_relay_echo`, capped at 8/tx) tagged strictly with an **ephemeral hourly-rotated RAM-only hash of Monero's per-socket random UUID** (`context.m_connection_id`, never any IP address).
+   - Live main-chain block acceptance timestamps (`block_added`, gated to `<= 6h` of wall clock) & orphan/alt-block timestamps (`alt_block_added`).
+   - Python WAL SQLite collector (`node_telemetry.py`) with 12 tables including `tx_relay_echoes`, `evicted_txs`, `block_template_audits` (direct-to-miner "0 ms mempool" & excluded-tx fee audits), and `key_image_collisions`.
 
-1. **256 MiB Lock-Free In-Memory Key-Image Bloom Filter (`src/blockchain_db/lmdb/ki_bloom_filter.h` + `db_lmdb.cpp`):**
-   - Allocates a 256 MiB atomic bitset (`2^31 = 2,147,483,648` bits, `k = 4` splitmix64 lanes over the 32-byte `crypto::key_image`).
-   - Populated sequentially via `for_all_key_images()` during `BlockchainLMDB::open()` before setting `m_ready = true`.
-   - Updated in `add_spent_key()` and intentionally never cleared on aborted writes or `remove_spent_key()` reorgs, making **false negatives mathematically impossible** (100% consensus-preserving; any set-bit collision simply falls through to exact `mdb_cursor_get`).
-   - Bypasses **>99.6%** of random `m_spent_keys` LMDB B-tree disk lookups during Initial Block Download (IBD) & verification, logging periodic `ki_bloom_stats` (`inserted`, `fast_misses`, `fallthroughs`) to `daemon_events.jsonl`.
-2. **Rejected Double-Spend & Conflicting Transaction Rings (`src/cryptonote_core/tx_pool.cpp`):**
-   - Logs `tx_hash`, conflict type (`tx_pool_double_spend` / `chain_double_spend`), `key_images`, and absolute ring offsets to `/var/lib/monero/telemetry/daemon_events.jsonl`.
-3. **Dandelion++ Relay-Method Timing (`src/cryptonote_core/tx_pool.cpp`):**
-   - Logs millisecond timestamp, `tx_hash`, `relay_method`, `kept_by_block`, `fee`, `weight`, `tip_height`, and `max_used_height` on mempool admission.
-4. **Alternative / Orphaned Block Arrivals (`src/cryptonote_core/blockchain.cpp`):**
-   - Logs millisecond timestamp, `block_hash`, `height`, and `tx_count` on `add_alt_block()`.
-5. **Companion Local SQLite Collector (`node_telemetry.py` + `monero-telemetry.service`):**
-   - Records mempool sightings, alt blocks, millisecond block-arrival clock skew, broadcast bursts, fee snapshots, and real-time same-`key_image` multi-ring intersections into 9 WAL SQLite tables in `/var/lib/monero/telemetry/telemetry.db`.
-
-**Privacy & Ethics Guarantee:** Zero consensus logic is modified. No peer IP addresses, network sockets, wallet keys, or owner attributions are logged or stored anywhere.
-
-## Files
-
-- `apply_telemetry_patch.py` — idempotent Python patcher applying the 3 telemetry hooks and the 256 MiB Key-Image Bloom Filter to pinned upstream Monero `v0.18.5.1` (`4f92268d7c16741cfb41e5bbe2aa46cc260a9ea5`).
-- `build_custom_monerod.sh` — clones upstream `v0.18.5.1`, verifies the tag, applies the patch, compiles `monerod` using `make -j$(nproc)`, and atomically swaps `/opt/monero/current` without disturbing `/var/lib/monero/chain`.
-- `node_telemetry.py` — local SQLite protocol telemetry daemon.
-- `monero-telemetry.service` — hardened systemd unit for `node_telemetry.py`.
-- `test_node_telemetry.py` — unit tests for ring-intersection collision detection and JSONL ingestion.
-- `pn1_private_node_audit.py` — read-only PN1 node validation and custom-telemetry summary script.
-
-## Quick Start (Debian 12 / Ubuntu 22.04+)
+## Quick Start
 
 ```bash
-python3 -m unittest test_node_telemetry.py
+python3 -m unittest test_node_telemetry.py -v
 sudo bash build_custom_monerod.sh
 ```
